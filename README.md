@@ -139,6 +139,12 @@ MORN_BUILD_NOTIFY_STATUS=failure morn-build-notify finish
 
 設定の `results` の `job` には Jenkins の工程名を書く（`step` は使わない）。ログのリンクは `BUILD_URL` の console。
 
+### 工程の失敗結果をファイルで渡す
+
+工程はビルド単位の `MORN_BUILD_NOTIFY_DIR/test-results.jsonl` に、失敗1件につきUTF-8のJSONを1行追記できます。`version` は `1`、`message` は通知してよい1行の原因です。`title`、`file`、`line` は発行側で添えられます。
+
+完了通知はこのファイルと既存のコンソール注釈を読み、同じ原因を1件にまとめます。未対応の版や壊れた行は読み飛ばし、従来のログから拾います。コマンドの実行結果や資格情報をそのまま `message` に渡さないでください。
+
 ## 送らずに確かめる
 
 ```bash

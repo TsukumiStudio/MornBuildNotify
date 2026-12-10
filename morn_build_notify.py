@@ -395,12 +395,37 @@ def error_details(run_jobs):
     return details
 
 
+def jenkins_result_messages(path):
+    """Read optional failure records from the producer without making network calls."""
+    messages = []
+    try:
+        with path.open(encoding="utf-8", errors="replace") as records:
+            for line in records:
+                try:
+                    result = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(result, dict) or result.get("version") != 1:
+                    continue
+                message = result.get("message")
+                if not isinstance(message, str):
+                    continue
+                message = " ".join(message.splitlines()).strip()[:300]
+                if message and message not in messages:
+                    messages.append(message)
+    except OSError:
+        pass
+    return messages
+
+
 def jenkins_error_details(run_jobs):
     """Jenkins のログはビルド1本分（パイプラインが MORN_BUILD_NOTIFY_DIR/log.txt に書く）。"""
     failed = [job["name"] for job in run_jobs if job.get("conclusion") in {"failure", "timed_out"}]
     path = state_dir() / "log.txt"
     log = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-    if found := annotations(log):
+    found = jenkins_result_messages(path.with_name("test-results.jsonl"))
+    found = list(dict.fromkeys([*found, *annotations(log)]))
+    if found:
         return [f"- {message}" for message in found]
     return [f"{failed[0] if failed else '失敗工程'}:\n{excerpt(log)}"] if log else []
 
