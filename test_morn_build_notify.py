@@ -315,6 +315,18 @@ class JenkinsTest(unittest.TestCase):
         self.assertEqual(list(json.loads(Path(os.environ["MORN_BUILD_NOTIFY_HISTORY"]).read_text())), ["Export"])
         self.assertIn(("Export", None), notify.estimates())
 
+    def test_structured_jenkins_results_keep_other_log_errors(self):
+        directory = notify.state_dir()
+        (directory / "test-results.jsonl").write_text(
+            '{"version":1,"message":"setup failed"}\n'
+            '{"version":1,"message":"structured only"}\n'
+            '{"version":2,"message":"unsupported"}\n'
+            '{"version":1,"message":false}\n'
+            'truncated\n'
+        )
+        (directory / "log.txt").write_text("::error::setup failed\n::error::another error\n")
+        self.assertEqual(notify.jenkins_error_details([]), ["- setup failed", "- structured only", "- another error"])
+
     def test_stage_is_ignored_on_actions(self):
         os.environ["GITHUB_ACTIONS"] = "true"
         with patch.object(notify, "warn") as warned:
