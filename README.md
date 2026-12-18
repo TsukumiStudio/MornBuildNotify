@@ -116,34 +116,14 @@ jobs:
 | `mentions` | 失敗時に呼ぶ人。GitHub ログイン名 → Discord ユーザーID。`*` は未登録・取得失敗時の宛先。無ければ誰も呼ばない |
 | `mention-message` | メンションに続く文 |
 
-## Jenkins で使う
+## bot として投稿する
 
-`JENKINS_URL` があり `GITHUB_ACTIONS` が無いと Jenkins として動く。工程は API から取らず、パイプラインが知らせたものを使う。裏の tick は無く、`stage` と `update` のたびに送る。MornJenkins の共有ライブラリ `mornBuildNotify` がこの手順を包んでいる。
-
-```sh
-morn-build-notify start
-morn-build-notify stage 書き出し in_progress   # in_progress / success / failure / cancelled / skipped
-morn-build-notify update "書き出し中：Web"
-MORN_BUILD_NOTIFY_STATUS=failure morn-build-notify finish
-```
+セルフホストランナーと同じ機械に MornDiscordBot の受付（`relay.py`）があれば、webhook の代わりにそこへ送って bot として投稿できる。
 
 | 環境変数 | 中身 |
 |---|---|
-| `MORN_BUILD_NOTIFY_WEBHOOK` / `MORN_BUILD_NOTIFY_CONFIG` | Actions と同じ |
-| `MORN_BUILD_NOTIFY_RELAY` / `MORN_BUILD_NOTIFY_RELAY_TOKEN` | webhook の代わりに送る同じ機械の受付（`http://127.0.0.1:<port>/channels/<名前>`、MornDiscordBot の `relay.py`）と合言葉。bot として投稿する |
-| `MORN_BUILD_NOTIFY_REPO` | `owner/repo` |
-| `MORN_BUILD_NOTIFY_DIR` | ビルド1本分の置き場。メッセージID・工程・`log.txt`（失敗時にパイプラインが書くログ）をここに置く |
-| `MORN_BUILD_NOTIFY_HISTORY` | 成功したビルドの工程ごとの所要秒数。次のバーの見積もりに使う。ビルドをまたいで残る場所にする |
-| `MORN_BUILD_NOTIFY_SHA` | 省略時は `GIT_COMMIT` |
-| `GH_TOKEN` | コミット作者の取得（メンションに使う）。無ければ件名を `git log` から取る |
-
-設定の `results` の `job` には Jenkins の工程名を書く（`step` は使わない）。ログのリンクは `BUILD_URL` の console。
-
-### 工程の失敗結果をファイルで渡す
-
-工程はビルド単位の `MORN_BUILD_NOTIFY_DIR/test-results.jsonl` に、失敗1件につきUTF-8のJSONを1行追記できます。`version` は `1`、`message` は通知してよい1行の原因です。`title`、`file`、`line` は発行側で添えられます。
-
-完了通知はこのファイルと既存のコンソール注釈を読み、同じ原因を1件にまとめます。未対応の版や壊れた行は読み飛ばし、従来のログから拾います。コマンドの実行結果や資格情報をそのまま `message` に渡さないでください。
+| `MORN_BUILD_NOTIFY_RELAY` | 受付の URL（`http://127.0.0.1:<port>/channels/<名前>`）。`webhook` にも同じ値を渡す（`webhook` が空だと何もしない） |
+| `MORN_BUILD_NOTIFY_RELAY_TOKEN` | 受付の合言葉。通知のステップにだけ渡す |
 
 ## 送らずに確かめる
 
