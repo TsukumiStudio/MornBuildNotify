@@ -2,10 +2,15 @@
 import io
 import json
 import os
+import socket
+import subprocess
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import morn_build_notify as notify
 
@@ -156,6 +161,51 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(send.call_count, 2)
         sleep.assert_called_once_with(1.5)
 
+    def test_gh_retries_only_temporary_failures(self):
+        self.addCleanup(setattr, notify, "gh_down", False)
+        dropped = subprocess.CalledProcessError(1, "gh", stderr="dial tcp: connect: operation timed out")
+        slow = subprocess.TimeoutExpired("gh", 20)
+        done = subprocess.CompletedProcess("gh", 0, stdout="ok")
+        missing = subprocess.CalledProcessError(1, "gh", stderr="gh: Not Found (HTTP 404)")
+        unauthenticated = subprocess.CalledProcessError(4, "gh", stderr="To get started with GitHub CLI")
+
+        def attempts(*results):
+            with patch.object(notify.subprocess, "run", side_effect=results) as run, patch.object(notify.time, "sleep"):
+                try:
+                    return notify.gh("x"), run.call_count
+                except (OSError, subprocess.SubprocessError) as error:
+                    return type(error), run.call_count
+
+        self.assertEqual(attempts(dropped, slow, done), ("ok", 3))
+        for permanent in (missing, unauthenticated):
+            self.assertEqual(attempts(permanent, done), (subprocess.CalledProcessError, 1))
+        self.assertEqual(attempts(FileNotFoundError(), done), (FileNotFoundError, 1))
+        # つながらない間は、呼び出しごとに待ち直さない。つながれば元の回数へ戻る。
+        self.assertEqual(attempts(dropped, dropped, dropped, done), (subprocess.CalledProcessError, 3))
+        self.assertEqual(attempts(dropped, done), (subprocess.CalledProcessError, 1))
+        self.assertEqual(attempts(done), ("ok", 1))
+        self.assertEqual(attempts(dropped, done), ("ok", 2))
+
+    def test_tick_survives_a_temporary_failure(self):
+        os.environ.update(MORN_BUILD_NOTIFY_MESSAGE_ID="123456789012345678", RUNNER_NAME="mac",
+                          RUNNER_TEMP=self.temp.name)
+        running, finished = self.progress_jobs(), self.progress_jobs()
+        finished[0]["status"] = "completed"
+        dropped = subprocess.CalledProcessError(1, "gh", stderr="connect: operation timed out")
+        gone = HTTPError(WEBHOOK, 404, "Not Found", {}, io.BytesIO(b"{}"))
+        patches = [patch.object(notify, "estimates", return_value={}), patch.object(notify.time, "sleep"),
+                   patch.object(notify, "commit_info", return_value=("件名", "someone"))]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        with patch.object(notify, "jobs", side_effect=[running, dropped, running, finished]), \
+                patch.object(notify, "request", side_effect=[TimeoutError(), {}]) as send:
+            notify.tick({})
+        self.assertEqual(send.call_count, 2, "The progress lost to a timeout is sent on the next round")
+        with patch.object(notify, "jobs", return_value=running), patch.object(notify, "request", side_effect=gone), \
+                self.assertRaises(HTTPError):
+            notify.tick({})  # a deleted message never comes back
+
     def test_tick_stops_when_own_job_completes(self):
         os.environ.update(MORN_BUILD_NOTIFY_MESSAGE_ID="123456789012345678", RUNNER_NAME="mac",
                           RUNNER_TEMP=self.temp.name)
@@ -300,3 +350,85 @@ class RelayTest(unittest.TestCase):
         os.environ["MORN_BUILD_NOTIFY_RELAY"] = "https://example.com/channels/build"
         with patch.object(notify, "warn"):
             self.assertEqual(self.send_all(["start"]), [])
+
+
+class ConnectionTest(unittest.TestCase):
+    """本物のソケットで、接続の失敗と、送った後の切断を見分ける。"""
+
+    def setUp(self):
+        received = self.received = []
+        self.script = []
+        script = self.script
+
+        class Handler(BaseHTTPRequestHandler):
+            def reply(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                received.append(self.command)
+                status = script.pop(0) if script else 200
+                if status is None:  # 受け取った後、返事をせずに切る
+                    self.close_connection = True
+                    return
+                body = b'{"id":"123456789012345678"}'
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            do_POST = do_PATCH = do_DELETE = reply
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        env = patch.dict(os.environ, {"MORN_BUILD_NOTIFY_RELAY": f"http://127.0.0.1:{server.server_port}/channels/build"})
+        env.start()
+        self.addCleanup(env.stop)
+        sleep = patch.object(notify.time, "sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def send(self, method, *failures):
+        """最初の接続を failures の順に失敗させる。"""
+        real, failures = socket.create_connection, list(failures)
+
+        def connect(*args, **kwargs):
+            if failures:
+                raise failures.pop(0)
+            return real(*args, **kwargs)
+
+        with patch("socket.create_connection", side_effect=connect):
+            return notify.request(method, {}, message_id=None if method == "POST" else "123456789012345678")
+
+    def test_every_method_retries_before_the_connection_opens(self):
+        for method in ("POST", "PATCH", "DELETE"):
+            self.received.clear()
+            self.assertEqual(self.send(method, socket.timeout(), ConnectionRefusedError())["id"], "123456789012345678")
+            self.assertEqual(self.received, [method])
+        with self.assertRaises(OSError):
+            self.send("POST", *[socket.timeout()] * 3)
+        self.assertEqual(self.sleep.call_count, 8)
+
+    def test_a_post_that_may_have_arrived_is_not_sent_again(self):
+        for lost in (None, 502):
+            self.received.clear()
+            self.script[:] = [lost]
+            with self.assertRaises(OSError):
+                self.send("POST")
+            self.assertEqual(self.received, ["POST"])
+            for method in ("PATCH", "DELETE"):
+                self.received.clear()
+                self.script[:] = [lost]
+                self.send(method)
+                self.assertEqual(self.received, [method, method])
+
+    def test_permanent_errors_are_not_retried(self):
+        self.script[:] = [404]
+        with self.assertRaises(HTTPError):
+            self.send("PATCH")
+        self.assertEqual(self.received, ["PATCH"])
+        self.script[:] = [429, 429]
+        with self.assertRaises(HTTPError):
+            self.send("PATCH")
+        self.assertEqual(self.received, ["PATCH"] * 3, "The rate limit is waited out only once")

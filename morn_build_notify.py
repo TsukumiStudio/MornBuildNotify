@@ -20,10 +20,11 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener
 
 MESSAGE_ID = re.compile(r"[0-9]{17,20}\Z")
 USER_AGENT = "MornBuildNotify/1.0"
@@ -34,6 +35,9 @@ BAR = 12
 # 同じ Webhook を使う他のビルドや start / finish の分を残す。
 TICK_SECONDS = 6
 TICK_LIMIT = 3 * 60 * 60
+# 一時的な失敗は、間をあけてこの回数まで試す。
+TRIES = 3
+RETRY_SECONDS = 3
 TITLES = {"success": "✅ ビルド成功", "failure": "❌ ビルド失敗",
           "cancelled": "⏹️ ビルド中止", "skipped": "⏭️ ビルドスキップ"}
 STATUS_LABELS = {
@@ -77,6 +81,47 @@ def load_config():
     return config
 
 
+# --- 一時的な失敗 ---------------------------------------------------------
+
+class NotConnected(OSError):
+    """接続が開く前の失敗。まだ何も送っていないので、投稿でも二重にならずにやり直せる。"""
+
+
+def connecting(base):
+    class Connection(base):
+        def connect(self):
+            try:
+                super().connect()
+            except OSError as error:
+                raise NotConnected(type(error).__name__) from error
+    return Connection
+
+
+class Http(HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(connecting(HTTPConnection), req)
+
+
+class Https(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(connecting(HTTPSConnection), req)
+
+
+urlopen = build_opener(Http, Https).open
+
+
+def temporary(error):
+    """時間をおけば直りうる失敗か。権限や指定の誤りは、やり直しても同じ。"""
+    if isinstance(error, HTTPError):
+        return error.code == 429 or error.code >= 500
+    if isinstance(error, subprocess.CalledProcessError):
+        # gh の終了コード 4 は未認証。
+        return error.returncode != 4 and not re.search(r"\(HTTP 4\d\d\)", error.stderr or "")
+    if isinstance(error, (FileNotFoundError, PermissionError)):
+        return False
+    return isinstance(error, (OSError, subprocess.TimeoutExpired))
+
+
 # --- Discord 送信 ---------------------------------------------------------
 
 def webhook_url():
@@ -108,16 +153,26 @@ def request(method, payload, *, wait=False, message_id=None):
     if relay:
         headers["Authorization"] = "Bearer " + os.environ.get("MORN_BUILD_NOTIFY_RELAY_TOKEN", "")
     req = Request(urlunsplit((parts.scheme, parts.netloc, path, query, "")), data=body, method=method, headers=headers)
-    for attempt in range(2):
+    limited = False
+    for attempt in range(1, TRIES + 1):
         try:
             with urlopen(req, timeout=10) as response:
                 return json.loads(response.read()) if response.status != 204 else {}
-        except HTTPError as error:
-            # 回数制限に当たったら、Discord が示す時間だけ待って一度だけやり直す。
-            if error.code != 429 or attempt:
+        except OSError as error:
+            if attempt == TRIES or not temporary(error):
                 raise
-            retry = json.loads(error.read() or b"{}").get("retry_after", 2)
-            time.sleep(min(float(retry), 30.0))
+            if isinstance(error, HTTPError) and error.code == 429:
+                # 回数制限に当たったら、Discord が示す時間だけ待って一度だけやり直す。
+                if limited:
+                    raise
+                limited = True
+                retry = json.loads(error.read() or b"{}").get("retry_after", 2)
+                time.sleep(min(float(retry), 30.0))
+                continue
+            # 送った後に切れた投稿は届いているかもしれないので、やり直さない。
+            if method == "POST" and not isinstance(getattr(error, "reason", None), NotConnected):
+                raise
+            time.sleep(RETRY_SECONDS)
 
 
 def message_id():
@@ -169,9 +224,26 @@ def phase_path():
 
 # --- GitHub API -----------------------------------------------------------
 
+gh_down = False
+
+
 def gh(*args):
-    return subprocess.run(["gh", "api", "--allow-escape-sequences", *args], capture_output=True,
-                          text=True, timeout=20, check=True).stdout
+    """読み取りだけに使う。使い切っても駄目だった後は、つながるまで1回ずつにして、通知のjobを長引かせない。"""
+    global gh_down
+    tries = 1 if gh_down else TRIES
+    for attempt in range(1, tries + 1):
+        try:
+            output = subprocess.run(["gh", "api", "--allow-escape-sequences", *args], capture_output=True,
+                                    text=True, timeout=20, check=True).stdout
+            gh_down = False
+            return output
+        except (OSError, subprocess.SubprocessError) as error:
+            if not temporary(error):
+                raise
+            if attempt == tries:
+                gh_down = True
+                raise
+            time.sleep(RETRY_SECONDS)
 
 
 def jobs():
@@ -512,20 +584,24 @@ def own_job(run_jobs):
 
 
 def tick(config):
-    """自分の job が終わるまで、数秒ごとにプログレスバーを進める。"""
+    """自分の job が終わるまで、数秒ごとにプログレスバーを進める。一時的な失敗は、その回だけ飛ばす。"""
     found, (commit, _) = estimates(), commit_info()
     mine, sent = None, None
     deadline = time.monotonic() + TICK_LIMIT
     while time.monotonic() < deadline:
-        run_jobs = jobs()
-        mine = mine or own_job(run_jobs)
-        job = next((j for j in run_jobs if j.get("id") == mine), None)
-        if mine and (not job or job.get("status") == "completed"):
-            return
-        payload = progress_payload(config, run_jobs, found, read_phase(), commit)
-        if payload != sent:
-            request("PATCH", payload, message_id=message_id())
-            sent = payload
+        try:
+            run_jobs = jobs()
+            mine = mine or own_job(run_jobs)
+            job = next((j for j in run_jobs if j.get("id") == mine), None)
+            if mine and (not job or job.get("status") == "completed"):
+                return
+            payload = progress_payload(config, run_jobs, found, read_phase(), commit)
+            if payload != sent:
+                request("PATCH", payload, message_id=message_id())
+                sent = payload
+        except (OSError, subprocess.SubprocessError) as error:
+            if not temporary(error):
+                raise
         time.sleep(TICK_SECONDS)
 
 
